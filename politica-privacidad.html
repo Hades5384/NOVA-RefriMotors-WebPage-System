@@ -208,9 +208,9 @@
         <section class="legal-card">
             <h2>2. Datos que Recopilamos en el Catálogo Web</h2>
             <ul>
-                <li><strong>Datos de Identificación para Cotizaciones:</strong> nombre o razón social, número de cédula o RIF, teléfono y dirección opcional que ingresas en el formulario de cliente o antes de enviar tu presupuesto por WhatsApp.</li>
-                <li><strong>Selección de Carrito y Consultas:</strong> repuestos, cantidades y categorías seleccionadas en tu lista de cotización para agilizar la atención comercial.</li>
-                <li><strong>Preferencias de Navegación Local:</strong> el sitio guarda localmente en tu navegador (<code>localStorage</code>) tu carrito y datos de contacto si eliges recordarlos para futuras consultas, sin requerir contraseñas bancarias ni datos de tarjetas en la web.</li>
+                <li><strong>Datos de Identificación para Cotizaciones:</strong> nombre o razón social, prefijo y número de cédula o RIF (<code>V-</code>, <code>J-</code>, <code>E-</code>, <code>G-</code>) y teléfono de contacto (WhatsApp) que ingresas en el formulario de acceso o en el carrito antes de enviar tu presupuesto.</li>
+                <li><strong>Selección de Carrito y Consultas:</strong> repuestos, cantidades y categorías seleccionadas en tu lista de cotización activa durante la sesión del navegador.</li>
+                <li><strong>Preferencias y Sesión Local:</strong> el sitio guarda en el almacenamiento local de tu navegador (<code>localStorage</code>) tus datos de sesión de cliente (<code>nova_customer_session</code> y <code>nova_last_client_info</code>) para agilizar futuras consultas y recordar tus datos si vuelves al catálogo. Al pulsar «Cerrar Sesión», se cierra tu sesión activa bloqueando los precios nuevamente.</li>
             </ul>
         </section>
 
@@ -231,24 +231,25 @@
                 oficial de atención (<strong>+58 424-6192394</strong>) bajo las políticas de mensajería correspondientes.
             </p>
             <p>
-                Si nuestro catálogo consulta disponibilidad o precios actualizados desde nuestros servidores en la nube
-                (Supabase), dicha conexión se realiza mediante protocolo seguro HTTPS.
+                Cuando te registras o envías una solicitud desde el formulario del catálogo o del carrito, tus datos
+                comerciales (nombre, RIF/cédula y teléfono) también se sincronizan mediante protocolo seguro HTTPS en
+                nuestra base de datos CRM en la nube (Supabase) para agilizar la atención y futuras consultas en tienda.
             </p>
         </section>
 
         <section class="legal-card">
             <h2>5. Derechos del Usuario y Contacto</h2>
             <p>
-                Puedes modificar o eliminar tus datos guardados en el navegador en cualquier momento desde el perfil de
-                cliente del catálogo o limpiando los datos del sitio, así como solicitar actualización o eliminación de tu
-                ficha comercial escribiendo por WhatsApp al <strong>+58 424-6192394</strong> o visitando nuestra sede en
-                Cabimas, Estado Zulia.
+                Puedes editar tus datos o cerrar sesión en cualquier momento desde tu perfil en el catálogo, limpiar el
+                almacenamiento del navegador, o solicitar la actualización o eliminación definitiva de tu ficha comercial
+                escribiendo por WhatsApp al <strong>+58 424-6192394</strong> o visitando nuestra sede en Cabimas,
+                Estado Zulia.
             </p>
-            <p>Última actualización: <strong>27 de noviembre de 2026</strong>.</p>
+            <p>Última actualización: <strong>30 de noviembre de 2026</strong>.</p>
         </section>
 
         <footer class="legal-footer">
-            &copy; 2026 NOVA RefriMotors C.A. (RIF: J-50440199-4) · <a href="catalog.html">Catálogo Web</a> · <a href="terminos-condiciones.html">Términos y Condiciones</a>
+            &copy; 2026 NOVA RefriMotors C.A. (RIF: J-50440199-4) · <a href="index.html">Inicio</a> · <a href="catalog.html">Catálogo Web</a> · <a href="terminos-condiciones.html">Términos y Condiciones</a>
         </footer>
     </main>
 </body>

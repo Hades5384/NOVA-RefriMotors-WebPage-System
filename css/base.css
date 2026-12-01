@@ -194,8 +194,7 @@ header {
     flex-shrink: 0;
 }
 
-.bcv-widget #bcv-display,
-.bcv-amount {
+.bcv-widget #bcv-display {
     font-size: 14px;
     font-weight: 900;
     color: var(--nova-blue);
@@ -310,12 +309,6 @@ header {
         font-size: 11.5px;
         text-align: center;
         flex-wrap: wrap;
-    }
-
-    .top-announcement-bar .announcement-cta {
-        margin-left: 2px;
-        font-weight: 800;
-        text-decoration: underline;
     }
 
     header {

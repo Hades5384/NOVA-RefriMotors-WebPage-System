@@ -78,8 +78,19 @@ function initAutoPlayForCard(carouselCard) {
     const track = carouselCard.querySelector('.carousel-track');
     if (!track) return;
 
+    function _getSlideStep(t) {
+        const firstSlide = t ? t.querySelector('.carousel-slide') : null;
+        if (firstSlide) {
+            const rect = firstSlide.getBoundingClientRect();
+            const styles = window.getComputedStyle(t);
+            const gap = parseFloat(styles.columnGap || styles.gap) || 20;
+            if (rect.width > 0) return Math.round(rect.width + gap);
+        }
+        return 340;
+    }
+
     function nextSlide() {
-        const slideWidth = 340;
+        const slideWidth = _getSlideStep(track);
         if (track.scrollLeft + track.clientWidth >= track.scrollWidth - 15) {
             track.scrollTo({ left: 0, behavior: 'smooth' });
         } else {
@@ -116,7 +127,11 @@ function updateProgress(track, fillEl, counterEl) {
         const slides = track.querySelectorAll('.carousel-slide');
         const totalSlides = slides.length;
         if (totalSlides > 0) {
-            const slideWidth = 340;
+            const firstSlide = slides[0];
+            const gap = parseFloat(window.getComputedStyle(track).columnGap || window.getComputedStyle(track).gap) || 20;
+            const slideWidth = (firstSlide && firstSlide.getBoundingClientRect().width > 0)
+                ? (firstSlide.getBoundingClientRect().width + gap)
+                : 340;
             const currentIndex = Math.min(
                 totalSlides,
                 Math.max(1, Math.round(track.scrollLeft / slideWidth) + 1)
@@ -133,6 +148,26 @@ function updateProgress(track, fillEl, counterEl) {
 // ==========================================
 document.addEventListener('DOMContentLoaded', () => {
     const cards = document.querySelectorAll('.carousel-bg-card');
+    let activeDragState = null;
+
+    function _stepForTrack(track) {
+        const s = track ? track.querySelector('.carousel-slide') : null;
+        if (s) {
+            const w = s.getBoundingClientRect().width;
+            const g = parseFloat(window.getComputedStyle(track).columnGap || window.getComputedStyle(track).gap) || 20;
+            if (w > 0) return Math.round(w + g);
+        }
+        return 340;
+    }
+
+    window.addEventListener('mouseup', () => {
+        if (!activeDragState) return;
+        const st = activeDragState;
+        st.isDown = false;
+        st.track.classList.remove('is-dragging');
+        setTimeout(() => { st.hasDragged = false; }, 50);
+        activeDragState = null;
+    });
 
     cards.forEach(card => {
         const wrapper = card.querySelector('.carousel-wrapper');
@@ -175,7 +210,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (prevBtn) {
             prevBtn.onclick = (e) => {
                 e.stopPropagation();
-                track.scrollBy({ left: -340, behavior: 'smooth' });
+                track.scrollBy({ left: -_stepForTrack(track), behavior: 'smooth' });
                 const activeCard = document.querySelector('.carousel-bg-card.active-brand');
                 initAutoPlayForCard(activeCard);
             };
@@ -185,7 +220,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (nextBtn) {
             nextBtn.onclick = (e) => {
                 e.stopPropagation();
-                track.scrollBy({ left: 340, behavior: 'smooth' });
+                track.scrollBy({ left: _stepForTrack(track), behavior: 'smooth' });
                 const activeCard = document.querySelector('.carousel-bg-card.active-brand');
                 initAutoPlayForCard(activeCard);
             };
@@ -194,40 +229,31 @@ document.addEventListener('DOMContentLoaded', () => {
         // ==========================================
         // ARRASTRE CINÉTICO CON RATÓN (DRAG-TO-SCROLL)
         // ==========================================
-        let isDown = false;
-        let startX = 0;
-        let scrollStart = 0;
-        let hasDragged = false;
+        const dragState = { track, isDown: false, startX: 0, scrollStart: 0, hasDragged: false };
 
         track.addEventListener('mousedown', (e) => {
-            isDown = true;
-            hasDragged = false;
+            dragState.isDown = true;
+            dragState.hasDragged = false;
+            dragState.startX = e.pageX - track.getBoundingClientRect().left;
+            dragState.scrollStart = track.scrollLeft;
+            activeDragState = dragState;
             track.classList.add('is-dragging');
-            startX = e.pageX - track.offsetLeft;
-            scrollStart = track.scrollLeft;
-        });
-
-        window.addEventListener('mouseup', () => {
-            if (!isDown) return;
-            isDown = false;
-            track.classList.remove('is-dragging');
-            setTimeout(() => { hasDragged = false; }, 50);
         });
 
         track.addEventListener('mousemove', (e) => {
-            if (!isDown) return;
+            if (!dragState.isDown) return;
             e.preventDefault();
-            const x = e.pageX - track.offsetLeft;
-            const walk = (x - startX) * 1.3;
+            const x = e.pageX - track.getBoundingClientRect().left;
+            const walk = (x - dragState.startX) * 1.3;
             if (Math.abs(walk) > 6) {
-                hasDragged = true;
+                dragState.hasDragged = true;
             }
-            track.scrollLeft = scrollStart - walk;
+            track.scrollLeft = dragState.scrollStart - walk;
         });
 
         // Prevenir click accidental en enlaces de productos al arrastrar
         track.addEventListener('click', (e) => {
-            if (hasDragged) {
+            if (dragState.hasDragged) {
                 e.preventDefault();
                 e.stopPropagation();
             }
@@ -239,7 +265,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const slides = track.querySelectorAll('.carousel-slide');
         slides.forEach(slide => {
             slide.addEventListener('mousemove', (e) => {
-                if (isDown) return;
+                if (dragState.isDown) return;
                 const rect = slide.getBoundingClientRect();
                 const x = e.clientX - rect.left;
                 const y = e.clientY - rect.top;
@@ -263,7 +289,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // 5. NAVEGACIÓN GLOBAL POR FLECHAS DE TECLADO (← / →)
     // ==========================================
     window.addEventListener('keydown', (e) => {
-        if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+        if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT') return;
 
         const activeCard = document.querySelector('.carousel-bg-card.active-brand');
         if (!activeCard) return;
@@ -272,10 +298,10 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!track) return;
 
         if (e.key === 'ArrowRight') {
-            track.scrollBy({ left: 340, behavior: 'smooth' });
+            track.scrollBy({ left: _stepForTrack(track), behavior: 'smooth' });
             initAutoPlayForCard(activeCard);
         } else if (e.key === 'ArrowLeft') {
-            track.scrollBy({ left: -340, behavior: 'smooth' });
+            track.scrollBy({ left: -_stepForTrack(track), behavior: 'smooth' });
             initAutoPlayForCard(activeCard);
         }
     });

@@ -3,14 +3,112 @@
 // ==========================================
 let TASA_BCV = 922.56;
 const NUMERO_WHATSAPP = "584246192394";
-const PORCENTAJE_UTILIDAD = 1.30;
-const PORCENTAJE_IVA = 1.16;
+
+function _escapeHtml(str) {
+    return String(str == null ? '' : str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function _formatPhoneDigits(raw) {
+    let digits = String(raw || '').replace(/\D/g, '');
+    if (digits.startsWith('58') && digits.length >= 12) {
+        digits = '0' + digits.slice(2);
+    }
+    digits = digits.slice(0, 11);
+    if (digits.length > 4) return digits.slice(0, 4) + '-' + digits.slice(4);
+    return digits;
+}
+
+function formatPhoneWithHyphen(inputEl, evt) {
+    if (!inputEl) return;
+    let digits = String(inputEl.value || '').replace(/\D/g, '');
+    if (digits.startsWith('58') && digits.length >= 12) digits = '0' + digits.slice(2);
+    digits = digits.slice(0, 11);
+    const isDeleting = evt && evt.inputType && evt.inputType.startsWith('delete');
+    if (digits.length > 4) {
+        inputEl.value = digits.slice(0, 4) + '-' + digits.slice(4);
+    } else if (digits.length === 4 && !isDeleting) {
+        inputEl.value = digits + '-';
+    } else {
+        inputEl.value = digits;
+    }
+}
+
+function _splitRif(rawRif) {
+    const clean = String(rawRif || '').trim().toUpperCase();
+    const match = clean.match(/^([VJEG])[\s-]*(.+)$/);
+    if (match) {
+        return { prefix: match[1] + '-', digits: match[2].replace(/\D/g, '') };
+    }
+    return { prefix: 'V-', digits: clean.replace(/\D/g, '') };
+}
+
+function _generateUniqueClientId() {
+    return 'CLI-' + Date.now().toString(36).toUpperCase().slice(-5) + '-' + Math.random().toString(36).slice(2, 5).toUpperCase();
+}
+
+let PORCENTAJE_UTILIDAD = 1.30;
+let PORCENTAJE_IVA = 1.16;
 let TASA_INTERNA = 1150;
 
 const SUPABASE_CRM_URL = "https://krsahhdkxfeehyernwmf.supabase.co";
 const SUPABASE_CRM_KEY = "sb_publishable_4dLnKHj89ri1Z9qV0JE3mw_nRGLhxbE";
 
+let _crmClient = null;
+function _getCRMClient() {
+    if (_crmClient) return _crmClient;
+    if (typeof window.supabase !== 'undefined' && window.supabase.createClient) {
+        _crmClient = window.supabase.createClient(SUPABASE_CRM_URL, SUPABASE_CRM_KEY);
+    }
+    return _crmClient;
+}
+
+const _cloudDisabledIds = new Set();
+const _cloudProductOverrides = new Map();
 let _pendingUnlockTargetId = null;
+
+function _isCatalogProductDisabled(prod) {
+    if (!prod) return true;
+    if (prod.inhabilitado || prod.activo === false || !prod.name || String(prod.name).trim() === '') return true;
+    if (prod.variants && Array.isArray(prod.variants) && prod.variants.length > 0) {
+        return prod.variants.every(v => _cloudDisabledIds.has(v.id) || v.inhabilitado || v.activo === false);
+    }
+    return _cloudDisabledIds.has(prod.id);
+}
+
+function _applyCloudOverrideToCatalog() {
+    if (typeof products === 'undefined' || !Array.isArray(products)) return;
+    products.forEach(p => {
+        if (p.variants && Array.isArray(p.variants)) {
+            p.variants.forEach(v => {
+                const ov = _cloudProductOverrides.get(v.id);
+                if (ov) {
+                    if (ov.nombre) v.name = ov.nombre;
+                    if (typeof ov.costo_compra === 'number' && ov.costo_compra > 0) v.costoCompra = ov.costo_compra;
+                    v.inhabilitado = !!ov.disabled;
+                    v.activo = !ov.disabled;
+                }
+            });
+            const activeVars = p.variants.filter(v => !v.inhabilitado && v.activo !== false);
+            if (activeVars.length > 0 && typeof activeVars[0].costoCompra === 'number') {
+                p.costoCompra = activeVars[0].costoCompra;
+            }
+        } else {
+            const ov = _cloudProductOverrides.get(p.id);
+            if (ov) {
+                if (ov.nombre) p.name = ov.nombre;
+                if (typeof ov.costo_compra === 'number' && ov.costo_compra > 0) p.costoCompra = ov.costo_compra;
+                if (ov.categoria) p.category = ov.categoria;
+                p.inhabilitado = !!ov.disabled;
+                p.activo = !ov.disabled;
+            }
+        }
+    });
+}
 
 // Función para sincronizar la visualización de la tasa BCV en cabecera y carrito
 function updateBcvDisplays() {
@@ -21,23 +119,76 @@ function updateBcvDisplays() {
     if (elCart) elCart.innerText = formatted;
 }
 
-// Sincronizar tasa BCV oficial desde Supabase si hay conexión
+// Sincronizar tasa BCV, márgenes y estado de productos desde Supabase si hay conexión
 (async function syncCloudSettings() {
     try {
-        if (typeof window.supabase !== 'undefined' && window.supabase.createClient) {
-            const client = window.supabase.createClient(SUPABASE_CRM_URL, SUPABASE_CRM_KEY);
-            const { data } = await client.from('configuracion').select('*').eq('id', 'default').maybeSingle();
-            if (data) {
-                const bcv = parseFloat(data.tasa_bcv);
-                if (!isNaN(bcv) && bcv > 0) {
-                    TASA_BCV = bcv;
-                    updateBcvDisplays();
-                }
-                const interna = parseFloat(data.tasa_interna);
-                if (!isNaN(interna) && interna > 0) TASA_INTERNA = interna;
+        const client = _getCRMClient();
+        if (!client) return;
+
+        let needsRerender = false;
+        const { data, error } = await client.from('configuracion').select('tasa_bcv,tasa_interna,porcentaje_utilidad,porcentaje_iva').eq('id', 'default').maybeSingle();
+        if (error) console.warn('[Catálogo Web] Aviso leyendo configuración:', error.message);
+        if (data) {
+            const bcv = parseFloat(data.tasa_bcv);
+            if (!isNaN(bcv) && bcv > 0 && Math.abs(bcv - TASA_BCV) > 0.001) {
+                TASA_BCV = bcv;
+                updateBcvDisplays();
+                needsRerender = true;
+            }
+            const interna = parseFloat(data.tasa_interna);
+            if (!isNaN(interna) && interna > 0 && Math.abs(interna - TASA_INTERNA) > 0.001) {
+                TASA_INTERNA = interna;
+                needsRerender = true;
+            }
+            const util = parseFloat(data.porcentaje_utilidad);
+            if (!isNaN(util) && util > 0) {
+                PORCENTAJE_UTILIDAD = util >= 1 ? util : (1 + util);
+                needsRerender = true;
+            }
+            const iva = parseFloat(data.porcentaje_iva);
+            if (!isNaN(iva) && iva >= 0) {
+                PORCENTAJE_IVA = iva >= 1 ? iva : (1 + iva);
+                needsRerender = true;
             }
         }
-    } catch (e) { }
+
+        // Sincronizar productos inhabilitados / actualizados desde el ERP
+        let from = 0;
+        const pageSize = 1000;
+        while (true) {
+            const { data: prodRows, error: prodErr } = await client
+                .from('productos')
+                .select('id, nombre, categoria, costo_compra, activo, specs')
+                .range(from, from + pageSize - 1);
+            if (prodErr || !Array.isArray(prodRows) || prodRows.length === 0) break;
+            prodRows.forEach(r => {
+                const isDis = r.activo === false || (r.specs && r.specs.inhabilitado === true) || !r.nombre || String(r.nombre).trim() === '';
+                if (isDis) _cloudDisabledIds.add(r.id);
+                else _cloudDisabledIds.delete(r.id);
+                _cloudProductOverrides.set(r.id, {
+                    nombre: r.nombre || '',
+                    categoria: r.categoria || '',
+                    costo_compra: parseFloat(r.costo_compra) || 0,
+                    disabled: isDis
+                });
+            });
+            needsRerender = true;
+            if (prodRows.length < pageSize) break;
+            from += pageSize;
+        }
+        _applyCloudOverrideToCatalog();
+
+        if (needsRerender) {
+            if (document.getElementById('products-container')) filterProducts();
+            if (document.getElementById('cart-items')) updateCartUI();
+            if (currentViewedProduct && document.getElementById('quickViewModal')?.classList.contains('active')) {
+                if (_isCatalogProductDisabled(currentViewedProduct)) closeQuickView();
+                else updateQuickViewPrices();
+            }
+        }
+    } catch (e) {
+        console.warn('[Catálogo Web] Sin sincronización en la nube (modo offline):', e);
+    }
 })();
 
 // Mostrar tasa BCV de forma segura al inicio
@@ -66,6 +217,98 @@ function hasCustomerSession() {
     return !!getCustomerSession();
 }
 
+function _populateClientFormFields({ nameEl, rifTypeEl, rifNumEl, phoneEl }, data, forceOverwrite = false) {
+    if (!data) return;
+    if (nameEl && (forceOverwrite || !nameEl.value.trim()) && (data.nombre || data.name)) {
+        nameEl.value = data.nombre || data.name;
+    }
+    if (data.rif) {
+        const { prefix, digits } = _splitRif(data.rif);
+        if (rifTypeEl && (forceOverwrite || !rifNumEl || !rifNumEl.value.trim())) {
+            rifTypeEl.value = prefix;
+        }
+        if (rifNumEl && (forceOverwrite || !rifNumEl.value.trim()) && digits) {
+            rifNumEl.value = digits;
+        }
+    }
+    if (phoneEl && (forceOverwrite || !phoneEl.value.trim()) && (data.telefono || data.phone)) {
+        phoneEl.value = _formatPhoneDigits(data.telefono || data.phone);
+    }
+}
+
+async function lookupClientInCloudByRif(rifPrefix, rifDigits, targetForm = 'register') {
+    const cleanDigits = String(rifDigits || '').replace(/\D/g, '');
+    if (cleanDigits.length < 5) return null;
+    const client = _getCRMClient();
+    if (!client) return null;
+    const prefix = String(rifPrefix || 'V-').toUpperCase().replace(/-?$/, '-');
+    const candidates = [`${prefix}${cleanDigits}`, `${prefix.replace('-', '')}${cleanDigits}`];
+    try {
+        const { data } = await client
+            .from('clientes')
+            .select('id,nombre,rif,telefono')
+            .in('rif', candidates)
+            .limit(1);
+        if (data && data.length > 0) {
+            const match = data[0];
+            if (targetForm === 'cart') {
+                _populateClientFormFields({
+                    nameEl: document.getElementById('customerName'),
+                    rifTypeEl: document.getElementById('customerRifType'),
+                    rifNumEl: document.getElementById('customerRifNum'),
+                    phoneEl: document.getElementById('customerPhone')
+                }, match, false);
+            } else {
+                _populateClientFormFields({
+                    nameEl: document.getElementById('clientFullName'),
+                    rifTypeEl: document.getElementById('clientRifType'),
+                    rifNumEl: document.getElementById('clientRifNum'),
+                    phoneEl: document.getElementById('clientPhone')
+                }, match, false);
+            }
+            return match;
+        }
+    } catch (e) {
+        console.warn('[CRM Lookup] Error consultando cliente:', e);
+    }
+    return null;
+}
+
+async function _upsertCustomerInCloud(clientData, sourceNote) {
+    const client = _getCRMClient();
+    if (!client) return false;
+    try {
+        const { prefix, digits } = _splitRif(clientData.rif);
+        const candidates = [`${prefix}${digits}`, `${prefix.replace('-', '')}${digits}`];
+        const { data: rows } = await client
+            .from('clientes')
+            .select('id')
+            .in('rif', candidates)
+            .limit(1);
+        if (rows && rows.length > 0 && rows[0].id) {
+            await client.from('clientes').update({
+                nombre: clientData.nombre,
+                rif: clientData.rif,
+                telefono: clientData.telefono,
+                notas: sourceNote
+            }).eq('id', rows[0].id);
+            return rows[0].id;
+        }
+        await client.from('clientes').insert([{
+            id: clientData.id,
+            nombre: clientData.nombre,
+            rif: clientData.rif,
+            telefono: clientData.telefono,
+            tipo: 'cliente',
+            notas: sourceNote
+        }]);
+        return clientData.id;
+    } catch (dbErr) {
+        console.warn('[Supabase CRM] Error sincronizando cliente:', dbErr);
+        return false;
+    }
+}
+
 function updateClientSessionPill() {
     const container = document.getElementById('clientSessionPill');
     if (!container) return;
@@ -73,9 +316,9 @@ function updateClientSessionPill() {
     if (session) {
         const firstName = (session.nombre || session.name || '').trim().split(' ')[0] || 'Cliente';
         container.innerHTML = `
-            <button class="client-pill-btn" onclick="openClientProfileModal()" title="Sesión activa: ${session.nombre} (${session.rif})">
+            <button class="client-pill-btn" onclick="openClientProfileModal()" title="Sesión activa: ${_escapeHtml(session.nombre)} (${_escapeHtml(session.rif)})">
                 <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path><circle cx="12" cy="7" r="4"></circle></svg>
-                <span>${firstName}</span>
+                <span>${_escapeHtml(firstName)}</span>
             </button>
         `;
     } else {
@@ -92,30 +335,14 @@ function openClientRegisterModal(targetProductId = null) {
     _pendingUnlockTargetId = targetProductId;
     const modal = document.getElementById('clientRegisterModal');
     if (modal) {
-        // Autocompletar automáticamente con datos de sesión o última información guardada
         const data = getCustomerSession() || getLastCustomerInfo();
         const nameInput = document.getElementById('clientFullName');
-        const rifTypeInput = document.getElementById('clientRifType');
-        const rifNumInput = document.getElementById('clientRifNum');
-        const phoneInput = document.getElementById('clientPhone');
-
-        if (data) {
-            if (nameInput && (!nameInput.value || nameInput.value.trim() === '') && (data.nombre || data.name)) {
-                nameInput.value = data.nombre || data.name;
-            }
-            if (data.rif) {
-                const match = data.rif.match(/^([VJECG]-?)(.+)$/i);
-                if (match) {
-                    if (rifTypeInput) rifTypeInput.value = match[1].toUpperCase().replace(/-?$/, '-');
-                    if (rifNumInput && (!rifNumInput.value || rifNumInput.value.trim() === '')) rifNumInput.value = match[2];
-                } else if (rifNumInput && (!rifNumInput.value || rifNumInput.value.trim() === '')) {
-                    rifNumInput.value = data.rif;
-                }
-            }
-            if (phoneInput && (!phoneInput.value || phoneInput.value.trim() === '') && (data.telefono || data.phone)) {
-                phoneInput.value = data.telefono || data.phone;
-            }
-        }
+        _populateClientFormFields({
+            nameEl: nameInput,
+            rifTypeEl: document.getElementById('clientRifType'),
+            rifNumEl: document.getElementById('clientRifNum'),
+            phoneEl: document.getElementById('clientPhone')
+        }, data, false);
 
         modal.classList.add('active');
         if (nameInput) setTimeout(() => nameInput.focus(), 150);
@@ -163,22 +390,12 @@ function editCustomerData() {
     const session = getCustomerSession();
     openClientRegisterModal();
     if (session) {
-        const nameInput = document.getElementById('clientFullName');
-        const rifTypeInput = document.getElementById('clientRifType');
-        const rifNumInput = document.getElementById('clientRifNum');
-        const phoneInput = document.getElementById('clientPhone');
-
-        if (nameInput) nameInput.value = session.nombre || '';
-        if (session.rif) {
-            const match = session.rif.match(/^([VJECG]-?)(.+)$/i);
-            if (match) {
-                if (rifTypeInput) rifTypeInput.value = match[1].toUpperCase().replace(/-?$/, '-');
-                if (rifNumInput) rifNumInput.value = match[2];
-            } else if (rifNumInput) {
-                rifNumInput.value = session.rif;
-            }
-        }
-        if (phoneInput) phoneInput.value = session.telefono || '';
+        _populateClientFormFields({
+            nameEl: document.getElementById('clientFullName'),
+            rifTypeEl: document.getElementById('clientRifType'),
+            rifNumEl: document.getElementById('clientRifNum'),
+            phoneEl: document.getElementById('clientPhone')
+        }, session, true);
     }
 }
 
@@ -186,8 +403,13 @@ function logoutCustomerSession() {
     closeClientProfileModal();
     localStorage.removeItem('nova_customer_session');
     localStorage.removeItem('nova_cliente_sesion');
+    ['clientFullName', 'clientRifNum', 'clientPhone', 'customerName', 'customerRifNum', 'customerPhone'].forEach(fid => {
+        const el = document.getElementById(fid);
+        if (el) el.value = '';
+    });
     updateClientSessionPill();
     filterProducts();
+    updateCartUI();
     showNovaAlert({
         title: "Sesión Cerrada",
         message: "Has cerrado sesión correctamente. Los precios se han bloqueado hasta tu próximo ingreso.",
@@ -204,22 +426,24 @@ async function submitClientRegister(e) {
 
     const fullName = nameInput ? nameInput.value.trim() : '';
     const rifPrefix = rifTypeInput ? rifTypeInput.value : 'V-';
-    const rifNumber = rifNumInput ? rifNumInput.value.trim() : '';
+    const rifNumber = rifNumInput ? rifNumInput.value.replace(/\D/g, '') : '';
     const fullRif = (rifPrefix + rifNumber).toUpperCase();
-    const phone = phoneInput ? phoneInput.value.trim() : '';
+    const phone = _formatPhoneDigits(phoneInput ? phoneInput.value : '');
+    const phoneDigits = phone.replace(/\D/g, '');
+    if (phoneInput && phone) phoneInput.value = phone;
 
-    if (!fullName || !rifNumber || !phone) {
+    if (!fullName || rifNumber.length < 5 || phoneDigits.length < 7) {
         showNovaAlert({
             title: "Datos Incompletos",
-            message: "Por favor, completa tu Nombre y Apellido, Cédula y Teléfono de contacto.",
+            message: "Por favor, completa tu Nombre y Apellido, Cédula/RIF (mínimo 5 dígitos) y Teléfono válido.",
             type: "warning"
         });
         return;
     }
 
-    // 1. Guardar sesión persistente
+    const existingSess = getCustomerSession();
     const clientData = {
-        id: 'CLI-' + Date.now().toString().slice(-4),
+        id: (existingSess && existingSess.id) ? existingSess.id : _generateUniqueClientId(),
         nombre: fullName,
         rif: fullRif,
         telefono: phone,
@@ -230,62 +454,34 @@ async function submitClientRegister(e) {
     localStorage.setItem('nova_cliente_sesion', JSON.stringify(clientData));
     localStorage.setItem('nova_last_client_info', JSON.stringify(clientData));
 
-    // 2. Prellenar datos en el carrito
-    const cartName = document.getElementById('customerName');
-    const cartPhone = document.getElementById('customerPhone');
-    if (cartName) cartName.value = fullName;
-    if (cartPhone) cartPhone.value = phone;
+    // Prellenar todos los campos del carrito (incluyendo tipo y número de RIF)
+    _populateClientFormFields({
+        nameEl: document.getElementById('customerName'),
+        rifTypeEl: document.getElementById('customerRifType'),
+        rifNumEl: document.getElementById('customerRifNum'),
+        phoneEl: document.getElementById('customerPhone')
+    }, clientData, true);
 
-    // 3. Sincronizar de inmediato con Supabase CRM (ERP)
-    try {
-        if (typeof window.supabase !== 'undefined' && window.supabase.createClient) {
-            const client = window.supabase.createClient(SUPABASE_CRM_URL, SUPABASE_CRM_KEY);
-            (async () => {
-                const { data: existing } = await client.from('clientes').select('id').eq('rif', clientData.rif).maybeSingle();
-                if (existing && existing.id) {
-                    await client.from('clientes').update({
-                        nombre: clientData.nombre,
-                        telefono: clientData.telefono,
-                        notas: 'Actualizado desde Catálogo Web Oficial'
-                    }).eq('id', existing.id);
-                    console.log('[Supabase CRM] Cliente existente actualizado:', existing.id);
-                } else {
-                    await client.from('clientes').insert([{
-                        id: clientData.id,
-                        nombre: clientData.nombre,
-                        rif: clientData.rif,
-                        telefono: clientData.telefono,
-                        tipo: 'cliente',
-                        notas: 'Registrado desde Catálogo Web Oficial'
-                    }]);
-                    console.log('[Supabase CRM] Nuevo cliente insertado con éxito:', clientData.id);
-                }
-            })().catch(err => console.warn('[Supabase CRM] Error sincronizando cliente:', err));
-        }
-    } catch (dbErr) {
-        console.warn('[Supabase CRM] Error de conexión:', dbErr);
-    }
+    // Sincronizar con Supabase CRM antes de abrir enlaces externos
+    await _upsertCustomerInCloud(clientData, 'Registrado / Actualizado desde Catálogo Web Oficial');
 
-    // 4. Notificación automática por WhatsApp a NOVA
     const waMsgText = `¡Hola NOVA RefriMotors! Acabo de ingresar a su catálogo web y deseo consultar repuestos y precios:\n\n👤 *Nombre:* ${fullName}\n🪪 *Cédula/RIF:* ${fullRif}\n📱 *Teléfono:* ${phone}\n\nQuedo atento a su asesoría técnica.`;
     const waUrl = `https://wa.me/${NUMERO_WHATSAPP}?text=${encodeURIComponent(waMsgText)}`;
-    window.open(waUrl, '_blank');
+    window.open(waUrl, '_blank', 'noopener,noreferrer');
 
-    // 5. Cerrar modal y desbloquear catálogo
     const modal = document.getElementById('clientRegisterModal');
     if (modal) modal.classList.remove('active');
 
     updateClientSessionPill();
     filterProducts();
+    updateCartUI();
 
-    // 6. Mensaje de bienvenida cordial
     showNovaAlert({
         title: "¡Bienvenido a NOVA!",
-        message: `Hola <b>${fullName}</b>. Ya puedes consultar todo nuestro catálogo con precios actualizados a tasa oficial BCV.`,
+        message: `Hola <b>${_escapeHtml(fullName)}</b>. Ya puedes consultar todo nuestro catálogo con precios actualizados a tasa oficial BCV.`,
         type: "success"
     });
 
-    // 7. Si intentaba ver un repuesto específico, abrirlo
     if (_pendingUnlockTargetId) {
         const targetId = _pendingUnlockTargetId;
         _pendingUnlockTargetId = null;
@@ -362,42 +558,40 @@ function filterProducts() {
     const searchInput = document.getElementById('searchInput');
     const query = searchInput ? searchInput.value.toLowerCase().trim() : '';
 
-    let filtered;
-    if (!query && currentCategory === 'Todos') {
-        filtered = products;
-    } else {
-        filtered = products.filter(prod => {
-            const matchesCategory = (currentCategory === 'Todos') || (prod.category === currentCategory);
-            if (!matchesCategory) return false;
+    const filtered = products.filter(prod => {
+        if (_isCatalogProductDisabled(prod)) return false;
 
-            if (!query) {
-                prod._matchedVariantIndex = -1;
+        const matchesCategory = (currentCategory === 'Todos') || (prod.category === currentCategory);
+        if (!matchesCategory) return false;
+
+        if (!query) {
+            prod._matchedVariantIndex = -1;
+            return true;
+        }
+
+        const nameMatch = prod.name && prod.name.toLowerCase().includes(query);
+        const idMatch = prod.id && prod.id.toLowerCase().includes(query);
+        const modelMatch = prod.model && prod.model.toLowerCase().includes(query);
+
+        if (nameMatch || idMatch || modelMatch) {
+            prod._matchedVariantIndex = -1;
+            return true;
+        }
+
+        if (prod.variants && prod.variants.length > 0) {
+            const vi = prod.variants.findIndex(v =>
+                !v.inhabilitado && v.activo !== false && !_cloudDisabledIds.has(v.id) &&
+                ((v.name && v.name.toLowerCase().includes(query)) ||
+                (v.id && v.id.toLowerCase().includes(query)))
+            );
+            if (vi !== -1) {
+                prod._matchedVariantIndex = vi;
                 return true;
             }
+        }
 
-            const nameMatch = prod.name && prod.name.toLowerCase().includes(query);
-            const idMatch = prod.id && prod.id.toLowerCase().includes(query);
-            const modelMatch = prod.model && prod.model.toLowerCase().includes(query);
-
-            if (nameMatch || idMatch || modelMatch) {
-                prod._matchedVariantIndex = -1;
-                return true;
-            }
-
-            if (prod.variants && prod.variants.length > 0) {
-                const vi = prod.variants.findIndex(v =>
-                    (v.name && v.name.toLowerCase().includes(query)) ||
-                    (v.id && v.id.toLowerCase().includes(query))
-                );
-                if (vi !== -1) {
-                    prod._matchedVariantIndex = vi;
-                    return true;
-                }
-            }
-
-            return false;
-        });
-    }
+        return false;
+    });
 
     setupPagination(filtered);
     const start = (currentPage - 1) * itemsPerPage;
@@ -475,38 +669,29 @@ function renderProducts(productList) {
     let htmlContent = '';
     productList.forEach(prod => {
         const precios = calcularPrecios(prod.costoCompra);
-        // Verificamos si el producto tiene imágenes guardadas. Si no, usamos NO_PHOTO
         const imgSrc = (prod.images && prod.images.length > 0) ? prod.images[0] : 'productos/NO_PHOTO.webp';
-
+        const safeProdId = _escapeHtml(prod.id);
+        const safeProdName = _escapeHtml(prod.name);
         const variantParam = (prod._matchedVariantIndex !== undefined && prod._matchedVariantIndex !== -1) ? `, ${prod._matchedVariantIndex}` : '';
-        const onClk = `openQuickView('${prod.id}'${variantParam})`;
+        const onClk = `openQuickView('${safeProdId}'${variantParam})`;
 
-        // Creamos la etiqueta de imagen usando la variable segura que acabamos de crear
-        const imgTag = `<img src="${imgSrc}" alt="${prod.name}" width="260" height="200" loading="lazy" decoding="async" onclick="${onClk}" onerror="this.src='productos/NO_PHOTO.webp'">`;
+        const imgTag = `<img src="${_escapeHtml(imgSrc)}" alt="${safeProdName}" width="260" height="200" loading="lazy" decoding="async" onclick="${onClk}" onerror="this.onerror=null;this.src='productos/NO_PHOTO.webp'">`;
 
-        let priceHtml = '';
-        let btnText = '';
-        let btnAction = '';
-
-        if (isUnlocked) {
-            priceHtml = `
-                <div class="price-container" style="margin-top: auto;">
+        const priceHtml = isUnlocked
+            ? `<div class="price-container" style="margin-top: auto;">
                     <div class="price-public-usd">Precio: $${precios.publicoUSD.toFixed(2)}</div>
                     <div class="price-public-bs">Ref: Bs. ${precios.publicoBs.toFixed(2)}</div>
-                </div>`;
-            btnText = prod.variants ? 'Ver Opciones' : 'Agregar al Pedido';
-            btnAction = prod.variants ? onClk : `addToCart('${prod.id}')`;
-        } else {
-            priceHtml = '';
-            btnText = prod.variants ? 'Ver Opciones' : 'Agregar al Pedido';
-            btnAction = prod.variants ? onClk : `addToCart('${prod.id}')`;
-        }
+                </div>`
+            : '';
+        const hasVars = prod.variants && prod.variants.some(v => !v.inhabilitado && v.activo !== false && !_cloudDisabledIds.has(v.id));
+        const btnText = hasVars ? 'Ver Opciones' : 'Agregar al Pedido';
+        const btnAction = hasVars ? onClk : `addToCart('${safeProdId}')`;
 
         htmlContent += `
             <div class="product-card">
                 ${imgTag}
-                <div class="product-code" onclick="${onClk}">CÓDIGO: ${prod.id}</div>
-                <div class="product-title" onclick="${onClk}">${prod.name}</div>
+                <div class="product-code" onclick="${onClk}">CÓDIGO: ${safeProdId}</div>
+                <div class="product-title" onclick="${onClk}">${safeProdName}</div>
                 ${priceHtml}
                 <button class="add-btn" onclick="${btnAction}">${btnText}</button>
             </div>
@@ -523,16 +708,17 @@ let currentVariantIndex = 0;
 
 function openQuickView(productId, autoVariantIndex = -1) {
     currentViewedProduct = products.find(p => p.id === productId);
-    if (!currentViewedProduct) return;
+    if (!currentViewedProduct || _isCatalogProductDisabled(currentViewedProduct)) return;
 
     currentVariantIndex = (autoVariantIndex !== -1 && autoVariantIndex !== undefined) ? autoVariantIndex : 0;
 
-    document.getElementById('qvCategory').innerText = currentViewedProduct.category;
-    document.getElementById('qvTitle').innerText = currentViewedProduct.name;
+    document.getElementById('qvCategory').innerText = currentViewedProduct.category || 'Repuestos';
+    document.getElementById('qvTitle').innerText = currentViewedProduct.name || '';
 
     const descEl = document.getElementById('qvDesc');
     const btnEl = document.getElementById('qvReadMoreBtn');
-    descEl.innerHTML = currentViewedProduct.desc;
+    const safeDesc = currentViewedProduct.desc || 'Consulta especificaciones y disponibilidad con nuestro equipo.';
+    descEl.innerHTML = _escapeHtml(safeDesc);
     descEl.classList.remove('expanded');
     btnEl.innerText = 'Leer más';
 
@@ -548,16 +734,22 @@ function openQuickView(productId, autoVariantIndex = -1) {
     const variantContainer = document.getElementById('qvVariantContainer');
     const variantSelect = document.getElementById('qvVariantSelect');
 
-    if (currentViewedProduct.variants) {
+    if (currentViewedProduct.variants && Array.isArray(currentViewedProduct.variants)) {
+        const activeIndexes = [];
+        currentViewedProduct.variants.forEach((v, idx) => {
+            if (!v.inhabilitado && v.activo !== false && !_cloudDisabledIds.has(v.id)) activeIndexes.push(idx);
+        });
+        if (!activeIndexes.includes(currentVariantIndex) && activeIndexes.length > 0) {
+            currentVariantIndex = activeIndexes[0];
+        }
         variantContainer.style.display = 'block';
         variantSelect.innerHTML = '';
-        currentViewedProduct.variants.forEach((v, index) => {
-            variantSelect.innerHTML += `<option value="${index}">${v.name}</option>`;
+        activeIndexes.forEach((index) => {
+            const v = currentViewedProduct.variants[index];
+            variantSelect.innerHTML += `<option value="${index}">${_escapeHtml(v.name)}</option>`;
         });
 
-        if (currentVariantIndex >= 0 && currentVariantIndex < currentViewedProduct.variants.length) {
-            variantSelect.value = currentVariantIndex;
-        }
+        variantSelect.value = currentVariantIndex;
 
         // Al cambiar de medida en el select, actualizamos precios, código e imagen correspondiente
         variantSelect.onchange = function () {
@@ -575,8 +767,9 @@ function openQuickView(productId, autoVariantIndex = -1) {
     // Especificaciones
     const specsTable = document.getElementById('qvSpecsTable');
     specsTable.innerHTML = '';
-    for (const [key, value] of Object.entries(currentViewedProduct.specs)) {
-        specsTable.innerHTML += `<tr><td>${key}</td><td>${value}</td></tr>`;
+    const specsObj = (currentViewedProduct.specs && typeof currentViewedProduct.specs === 'object') ? currentViewedProduct.specs : {};
+    for (const [key, value] of Object.entries(specsObj)) {
+        specsTable.innerHTML += `<tr><td>${_escapeHtml(key)}</td><td>${_escapeHtml(value)}</td></tr>`;
     }
 
     // Miniaturas
@@ -632,8 +825,6 @@ function updateQuickViewPrices() {
 
     const isUnlocked = hasCustomerSession();
     const priceBox = document.querySelector('.qv-price-box');
-    const existingGated = document.getElementById('qvPriceGatedContainer');
-    if (existingGated) existingGated.remove();
 
     if (!isUnlocked) {
         if (priceBox) priceBox.style.display = 'none';
@@ -765,7 +956,7 @@ function closeQuickView(event) {
 // ==========================================
 function addToCart(productId) {
     const product = products.find(p => p.id === productId);
-    if (product && !product.variants) {
+    if (product && !product.variants && !_isCatalogProductDisabled(product)) {
         addItemToCart(product);
     }
 }
@@ -812,6 +1003,31 @@ function updateCartUI() {
     let totalNovaUSD = 0;
     let totalItems = 0;
 
+    const syncCartCustomerBannerAndInputs = () => {
+        if (isUnlocked) {
+            const session = getCustomerSession();
+            if (cartCustomerAuthNotice) {
+                cartCustomerAuthNotice.style.display = 'flex';
+                if (cartCustomerActiveName) cartCustomerActiveName.innerText = (session && session.nombre) ? session.nombre : 'Cliente';
+                if (cartCustomerActiveRif) cartCustomerActiveRif.innerText = (session && session.rif) ? `(${session.rif})` : '';
+            }
+            if (cartCustomerUnauthNotice) cartCustomerUnauthNotice.style.display = 'none';
+            if (cartCustomerInputs) cartCustomerInputs.style.display = 'none';
+        } else {
+            if (cartCustomerAuthNotice) cartCustomerAuthNotice.style.display = 'none';
+            if (cartCustomerUnauthNotice) cartCustomerUnauthNotice.style.display = 'block';
+            if (cartCustomerInputs) cartCustomerInputs.style.display = 'block';
+        }
+        if (cartSubmitBtnText) cartSubmitBtnText.innerText = 'Consultar Disponibilidad por WhatsApp';
+        const savedData = getCustomerSession() || getLastCustomerInfo();
+        _populateClientFormFields({
+            nameEl: document.getElementById('customerName'),
+            rifTypeEl: document.getElementById('customerRifType'),
+            rifNumEl: document.getElementById('customerRifNum'),
+            phoneEl: document.getElementById('customerPhone')
+        }, savedData, false);
+    };
+
     if (cart.length === 0) {
         if (cartContainer) cartContainer.innerHTML = '<p style="text-align:center; color:#999; margin-top: 20px;">Tu carrito está vacío.</p>';
         if (cartCount) cartCount.innerText = "0";
@@ -819,6 +1035,7 @@ function updateCartUI() {
         if (cartTotalNova) cartTotalNova.innerText = "$0.00";
         if (cartPricesUnlocked) cartPricesUnlocked.style.display = isUnlocked ? 'flex' : 'none';
         if (cartPricesLocked) cartPricesLocked.style.display = isUnlocked ? 'none' : 'block';
+        syncCartCustomerBannerAndInputs();
         return;
     }
 
@@ -848,10 +1065,10 @@ function updateCartUI() {
         htmlContent += `
             <div class="cart-item">
                 <div class="cart-item-info">
-                    <img src="${imgSource}" alt="${item.name}" class="cart-item-img" onerror="this.onerror=null;this.src='productos/NO_PHOTO.webp'">
+                    <img src="${_escapeHtml(imgSource)}" alt="${_escapeHtml(item.name)}" class="cart-item-img" onerror="this.onerror=null;this.src='productos/NO_PHOTO.webp'">
                     <div class="cart-item-details">
-                        <span class="cart-item-code">${item.id}</span>
-                        <span class="cart-item-name">${item.name}</span>
+                        <span class="cart-item-code">${_escapeHtml(item.id)}</span>
+                        <span class="cart-item-name">${_escapeHtml(item.name)}</span>
                         ${priceText}
                     </div>
                 </div>
@@ -879,50 +1096,11 @@ function updateCartUI() {
         if (cartTotalNova) cartTotalNova.innerText = `$${totalNovaUSD.toFixed(2)}`;
         if (cartPricesUnlocked) cartPricesUnlocked.style.display = 'flex';
         if (cartPricesLocked) cartPricesLocked.style.display = 'none';
-
-        const session = getCustomerSession();
-        if (cartCustomerAuthNotice) {
-            cartCustomerAuthNotice.style.display = 'flex';
-            if (cartCustomerActiveName) cartCustomerActiveName.innerText = (session && session.nombre) ? session.nombre : 'Cliente';
-            if (cartCustomerActiveRif) cartCustomerActiveRif.innerText = (session && session.rif) ? `(${session.rif})` : '';
-        }
-        if (cartCustomerUnauthNotice) cartCustomerUnauthNotice.style.display = 'none';
-        if (cartCustomerInputs) cartCustomerInputs.style.display = 'none';
-        if (cartSubmitBtnText) cartSubmitBtnText.innerText = 'Consultar Disponibilidad por WhatsApp';
     } else {
         if (cartPricesUnlocked) cartPricesUnlocked.style.display = 'none';
         if (cartPricesLocked) cartPricesLocked.style.display = 'block';
-
-        if (cartCustomerAuthNotice) cartCustomerAuthNotice.style.display = 'none';
-        if (cartCustomerUnauthNotice) cartCustomerUnauthNotice.style.display = 'block';
-        if (cartCustomerInputs) cartCustomerInputs.style.display = 'block';
-        if (cartSubmitBtnText) cartSubmitBtnText.innerText = 'Consultar Disponibilidad por WhatsApp';
     }
-
-    // Autocompletar inputs si están vacíos
-    const savedData = getCustomerSession() || getLastCustomerInfo();
-    if (savedData) {
-        const nameInput = document.getElementById('customerName');
-        const rifTypeInput = document.getElementById('customerRifType');
-        const rifNumInput = document.getElementById('customerRifNum');
-        const phoneInput = document.getElementById('customerPhone');
-
-        if (nameInput && (!nameInput.value || nameInput.value.trim() === '') && (savedData.nombre || savedData.name)) {
-            nameInput.value = savedData.nombre || savedData.name;
-        }
-        if (savedData.rif) {
-            const match = savedData.rif.match(/^([VJECG]-?)(.+)$/i);
-            if (match) {
-                if (rifTypeInput) rifTypeInput.value = match[1].toUpperCase().replace(/-?$/, '-');
-                if (rifNumInput && (!rifNumInput.value || rifNumInput.value.trim() === '')) rifNumInput.value = match[2];
-            } else if (rifNumInput && (!rifNumInput.value || rifNumInput.value.trim() === '')) {
-                rifNumInput.value = savedData.rif;
-            }
-        }
-        if (phoneInput && (!phoneInput.value || phoneInput.value.trim() === '') && (savedData.telefono || savedData.phone)) {
-            phoneInput.value = savedData.telefono || savedData.phone;
-        }
-    }
+    syncCartCustomerBannerAndInputs();
 }
 
 function removeFromCart(index) {
@@ -1027,7 +1205,7 @@ function closeNovaAlert(event) {
 // ==========================================
 // ENVÍO DE PEDIDO POR WHATSAPP Y DESBLOQUEO
 // ==========================================
-function sendWhatsApp() {
+async function sendWhatsApp() {
     if (cart.length === 0) {
         showNovaAlert({
             type: 'warning',
@@ -1044,12 +1222,15 @@ function sendWhatsApp() {
 
     const clientName = nameInput ? nameInput.value.trim() : '';
     const rifPrefix = rifTypeInput ? rifTypeInput.value : 'V-';
-    const rifNumber = rifNumInput ? rifNumInput.value.trim() : '';
-    const clientPhone = phoneInput ? phoneInput.value.trim() : '';
+    const rifNumber = rifNumInput ? rifNumInput.value.replace(/\D/g, '') : '';
+    const clientPhone = _formatPhoneDigits(phoneInput ? phoneInput.value : '');
+    const clientPhoneDigits = clientPhone.replace(/\D/g, '');
+    if (phoneInput && clientPhone) phoneInput.value = clientPhone;
 
     const isUnlocked = hasCustomerSession();
+    const cartInputsVisible = document.getElementById('cartCustomerInputs')?.style.display !== 'none';
 
-    if (!isUnlocked) {
+    if (!isUnlocked || cartInputsVisible) {
         if (!clientName) {
             showNovaAlert({
                 type: 'warning',
@@ -1070,7 +1251,7 @@ function sendWhatsApp() {
             showNovaAlert({
                 type: 'warning',
                 title: 'Cédula o RIF Requerido',
-                message: 'Por favor, indícanos tu número de Cédula o RIF para emitir tu presupuesto formal.',
+                message: 'Por favor, indícanos tu número de Cédula o RIF válido (mínimo 5 dígitos) para emitir tu presupuesto formal.',
                 confirmText: 'Completar Cédula',
                 onConfirm: () => {
                     if (rifNumInput) {
@@ -1082,11 +1263,11 @@ function sendWhatsApp() {
             return;
         }
 
-        if (!clientPhone || clientPhone.length < 7) {
+        if (clientPhoneDigits.length < 7) {
             showNovaAlert({
                 type: 'warning',
                 title: 'Teléfono Requerido',
-                message: 'Por favor, indícanos tu número de WhatsApp para enviarte la cotización.',
+                message: 'Por favor, indícanos un número de WhatsApp válido (ej: 0412-1234567) para enviarte la cotización.',
                 confirmText: 'Completar Teléfono',
                 onConfirm: () => {
                     if (phoneInput) {
@@ -1098,9 +1279,10 @@ function sendWhatsApp() {
             return;
         }
 
-        const fullRif = `${rifPrefix}${rifNumber}`;
+        const existingSession = getCustomerSession();
+        const fullRif = `${rifPrefix}${rifNumber}`.toUpperCase();
         const newClientData = {
-            id: `CLI-${Date.now().toString().slice(-6)}`,
+            id: (existingSession && existingSession.id) ? existingSession.id : _generateUniqueClientId(),
             nombre: clientName,
             rif: fullRif,
             telefono: clientPhone,
@@ -1112,30 +1294,15 @@ function sendWhatsApp() {
         localStorage.setItem('nova_cliente_sesion', JSON.stringify(newClientData));
         localStorage.setItem('nova_last_client_info', JSON.stringify(newClientData));
 
-        if (typeof supabaseClient !== 'undefined' && supabaseClient) {
-            (async () => {
-                try {
-                    await supabaseClient.from('clientes').insert([{
-                        nombre: newClientData.nombre,
-                        rif: newClientData.rif,
-                        telefono: newClientData.telefono,
-                        tipo: 'cliente',
-                        notas: 'Registrado desde Carrito del Catálogo Web'
-                    }]);
-                } catch (dbErr) {
-                    console.warn('[CRM Sync Error]', dbErr);
-                }
-            })();
-        }
+        await _upsertCustomerInCloud(newClientData, 'Registrado / Actualizado desde Carrito del Catálogo Web');
 
-        // Desbloquear catálogo en pantalla inmediatamente
         updateClientSessionPill();
         filterProducts();
     }
 
     const session = getCustomerSession();
     const finalName = clientName || (session ? session.nombre : 'Cliente');
-    const finalRif = rifNumber ? `${rifPrefix}${rifNumber}` : (session ? session.rif : '');
+    const finalRif = rifNumber ? `${rifPrefix}${rifNumber}`.toUpperCase() : (session ? session.rif : '');
     const finalPhone = clientPhone || (session ? session.telefono : '');
     const rifString = finalRif ? `\n🪪 *Cédula/RIF:* ${finalRif}` : '';
     const phoneString = finalPhone ? `\n📱 *Teléfono:* ${finalPhone}` : '';
@@ -1145,29 +1312,33 @@ function sendWhatsApp() {
     ];
 
     let totalEstimadoUSD = 0;
+    let totalEstimadoBs = 0;
+    let totalNovaUSD = 0;
     cart.forEach(item => {
         const precios = calcularPrecios(item.costoCompra);
         const subtotalUSD = precios.publicoUSD * item.quantity;
+        const subtotalBs = precios.publicoBs * item.quantity;
         totalEstimadoUSD += subtotalUSD;
+        totalEstimadoBs += subtotalBs;
+        totalNovaUSD += precios.novaClientesUSD * item.quantity;
         messageLines.push(`• *${item.name}* [Código: ${item.id}] x${item.quantity} -> Ref: $${subtotalUSD.toFixed(2)}`);
     });
 
-    messageLines.push(`\n*Total Estimado:* $${totalEstimadoUSD.toFixed(2)}`);
+    messageLines.push(`\n*Total Estimado BCV:* $${totalEstimadoUSD.toFixed(2)} (Bs. ${totalEstimadoBs.toFixed(2)})`);
+    messageLines.push(`*Total Descuento NovaClientes:* $${totalNovaUSD.toFixed(2)}`);
     messageLines.push(`¿Podrían confirmarme la disponibilidad en tienda? ¡Muchas gracias!`);
 
     const fullMessage = messageLines.join('\n');
     const destinationPhone = NUMERO_WHATSAPP.replace(/[^0-9]/g, '');
     const whatsappURL = `https://wa.me/${destinationPhone}?text=${encodeURIComponent(fullMessage)}`;
-    window.open(whatsappURL, '_blank');
+    window.open(whatsappURL, '_blank', 'noopener,noreferrer');
 
-    // Actualizar UI del carrito ahora desbloqueado
     updateCartUI();
 
-    // Mensaje de bienvenida cordial si se registró en este envío
     if (!isUnlocked) {
         showNovaAlert({
             title: "¡Bienvenido a NOVA!",
-            message: `Hola <b>${finalName}</b>. Tu solicitud ha sido enviada por WhatsApp y ya puedes consultar todos nuestros repuestos con sus precios oficiales.`,
+            message: `Hola <b>${_escapeHtml(finalName)}</b>. Tu solicitud ha sido enviada por WhatsApp y ya puedes consultar todos nuestros repuestos con sus precios oficiales.`,
             type: "success"
         });
     }
@@ -1176,6 +1347,11 @@ function sendWhatsApp() {
 // Cerrar modales con la tecla Escape
 window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
+        const zoomOverlay = document.getElementById('zoomOverlay');
+        if (zoomOverlay && zoomOverlay.classList.contains('active')) {
+            closeZoom();
+            return;
+        }
         const profModal = document.getElementById('clientProfileModal');
         if (profModal && profModal.classList.contains('active')) {
             closeClientProfileModal();
@@ -1233,56 +1409,34 @@ function removeProductFromHash() {
 
 function readHashAndRestore() {
     const hash = location.hash.slice(1);
-    if (!hash) { filterProducts(); return; }
-
     const params = new URLSearchParams(hash);
+    const category = params.get('category') || 'Todos';
+    const search = params.get('search') || '';
+    const page = parseInt(params.get('page'), 10);
 
-    // Restaurar categoría
-    const category = params.get('category');
-    if (category) {
-        currentCategory = category;
-        document.querySelectorAll('.cat-btn').forEach(btn => {
-            btn.classList.remove('active');
-            if (btn.textContent.trim() === category) {
-                btn.classList.add('active');
-                if (typeof btn.scrollIntoView === 'function') {
-                    btn.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
-                }
-            }
-        });
-    }
+    currentCategory = category;
+    document.querySelectorAll('.cat-btn').forEach(btn => {
+        btn.classList.toggle('active', btn.textContent.trim() === category);
+        if (btn.classList.contains('active') && typeof btn.scrollIntoView === 'function') {
+            btn.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+        }
+    });
 
-    // Restaurar filtro de letra (si se proporcionó)
-    const letter = params.get('letter');
-    if (letter) {
-        document.querySelectorAll('.alpha-btn').forEach(btn => btn.classList.remove('active'));
-        const letterBtn = document.getElementById('letter-' + letter);
-        if (letterBtn) letterBtn.classList.add('active');
-    }
+    const searchEl = document.getElementById('searchInput');
+    if (searchEl) searchEl.value = search;
+    currentPage = (page && page > 0) ? page : 1;
 
-    // Restaurar búsqueda
-    const search = params.get('search');
-    if (search) document.getElementById('searchInput').value = search;
-
-    // Restaurar página
-    const page = parseInt(params.get('page'));
-    if (page && page > 0) currentPage = page;
-
-    // Renderizar con el estado restaurado
     filterProducts();
 
-    // Abrir producto si viene en el hash
     const productId = params.get('product');
     if (productId) {
-        // Buscar como producto principal
         const found = products.find(p => p.id === productId);
         if (found) {
-            openQuickView(productId);
+            if (!_isCatalogProductDisabled(found)) openQuickView(productId);
         } else {
-            // Buscar como variante dentro de un producto padre
             for (const p of products) {
                 if (p.variants) {
-                    const vi = p.variants.findIndex(v => v.id === productId);
+                    const vi = p.variants.findIndex(v => v.id === productId && !v.inhabilitado && v.activo !== false && !_cloudDisabledIds.has(v.id));
                     if (vi !== -1) {
                         openQuickView(p.id, vi);
                         break;
@@ -1291,8 +1445,7 @@ function readHashAndRestore() {
             }
         }
     } else {
-        // Cerrar QuickView si estaba abierta
-        document.getElementById('quickViewModal').classList.remove('active');
+        document.getElementById('quickViewModal')?.classList.remove('active');
     }
 }
 

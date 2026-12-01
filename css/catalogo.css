@@ -167,25 +167,6 @@
     right: 10px;
 }
 
-@media (max-width: 768px) {
-    .category-menu {
-        padding: 12px 14px;
-        gap: 8px;
-        cursor: default;
-    }
-    .cat-btn {
-        padding: 6px 13px;
-        font-size: 12px;
-    }
-    .cat-nav-arrow {
-        display: none;
-    }
-    .category-nav-wrapper::before,
-    .category-nav-wrapper::after {
-        width: 24px;
-    }
-}
-
 /* ==========================================
    GRILLA Y TARJETAS DE PRODUCTOS
 ========================================== */
@@ -425,42 +406,6 @@
     .page-btn.active {
         font-size: 16px;
     }
-}
-
-/* ==========================================
-   BOTÓN DE ACCIÓN 'VER PRECIO' Y MODAL DE REGISTRO
-========================================== */
-.btn-action-ver-precio {
-    width: 100%;
-    padding: 10px 14px;
-    background: #f0f7ff;
-    color: var(--nova-blue);
-    border: 1.5px solid #b8daff;
-    border-radius: 10px;
-    font-size: 13px;
-    font-weight: 700;
-    cursor: pointer;
-    transition: all 0.22s ease;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    font-family: inherit;
-    margin-bottom: 8px;
-}
-.btn-action-ver-precio:hover {
-    background: var(--nova-blue);
-    color: #ffffff;
-    border-color: var(--nova-blue);
-    transform: translateY(-1px);
-    box-shadow: 0 4px 12px rgba(0, 69, 138, 0.2);
-}
-
-.qv-gated-btn {
-    padding: 13px 20px;
-    font-size: 15px;
-    margin: 12px 0 16px;
-    border-radius: 12px;
 }
 
 .client-modal-overlay {
