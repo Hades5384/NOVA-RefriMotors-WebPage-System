@@ -82,30 +82,97 @@ function _isCatalogProductDisabled(prod) {
 
 function _applyCloudOverrideToCatalog() {
     if (typeof products === 'undefined' || !Array.isArray(products)) return;
+    const knownIds = new Set();
+    const productsById = new Map();
+
     products.forEach(p => {
+        if (!p || !p.id) return;
+        productsById.set(p.id, p);
         if (p.variants && Array.isArray(p.variants)) {
             p.variants.forEach(v => {
+                if (!v || !v.id) return;
+                knownIds.add(v.id);
                 const ov = _cloudProductOverrides.get(v.id);
                 if (ov) {
                     if (ov.nombre) v.name = ov.nombre;
-                    if (typeof ov.costo_compra === 'number' && ov.costo_compra > 0) v.costoCompra = ov.costo_compra;
+                    if (typeof ov.costo_compra === 'number' && ov.costo_compra >= 0) v.costoCompra = ov.costo_compra;
+                    if (typeof ov.porcentaje_utilidad === 'number') v.porcentajeUtilidad = ov.porcentaje_utilidad;
+                    if (typeof ov.iva === 'number') v.iva = ov.iva;
+                    if (ov.oferta !== undefined) v.oferta = ov.oferta;
+                    if (typeof ov.precio_novacliente === 'number' && ov.precio_novacliente > 0) v.precioNovaClienteUSD = ov.precio_novacliente;
+                    if (ov.descripcion) v.desc = ov.descripcion;
                     v.inhabilitado = !!ov.disabled;
                     v.activo = !ov.disabled;
                 }
             });
             const activeVars = p.variants.filter(v => !v.inhabilitado && v.activo !== false);
-            if (activeVars.length > 0 && typeof activeVars[0].costoCompra === 'number') {
-                p.costoCompra = activeVars[0].costoCompra;
+            if (activeVars.length > 0) {
+                const first = activeVars[0];
+                if (typeof first.costoCompra === 'number') p.costoCompra = first.costoCompra;
+                if (typeof first.porcentajeUtilidad === 'number') p.porcentajeUtilidad = first.porcentajeUtilidad;
+                if (typeof first.iva === 'number') p.iva = first.iva;
+                if (first.oferta !== undefined) p.oferta = first.oferta;
             }
         } else {
+            knownIds.add(p.id);
             const ov = _cloudProductOverrides.get(p.id);
             if (ov) {
                 if (ov.nombre) p.name = ov.nombre;
-                if (typeof ov.costo_compra === 'number' && ov.costo_compra > 0) p.costoCompra = ov.costo_compra;
+                if (typeof ov.costo_compra === 'number' && ov.costo_compra >= 0) p.costoCompra = ov.costo_compra;
                 if (ov.categoria) p.category = ov.categoria;
+                if (ov.modelo) p.model = ov.modelo;
+                if (ov.descripcion) p.desc = ov.descripcion;
+                if (typeof ov.porcentaje_utilidad === 'number') p.porcentajeUtilidad = ov.porcentaje_utilidad;
+                if (typeof ov.iva === 'number') p.iva = ov.iva;
+                if (ov.oferta !== undefined) p.oferta = ov.oferta;
+                if (typeof ov.precio_novacliente === 'number' && ov.precio_novacliente > 0) p.precioNovaClienteUSD = ov.precio_novacliente;
+                if (Array.isArray(ov.imagenes) && ov.imagenes.length > 0) p.images = ov.imagenes;
                 p.inhabilitado = !!ov.disabled;
                 p.activo = !ov.disabled;
             }
+        }
+    });
+
+    // Inyectar productos nuevos creados en el ERP desde Supabase (sin requerir editar productos.js)
+    _cloudProductOverrides.forEach((ov, sku) => {
+        if (knownIds.has(sku) || ov.disabled || !ov.nombre) return;
+        const parentProd = ov.parent_id ? productsById.get(ov.parent_id) : null;
+        if (parentProd && Array.isArray(parentProd.variants)) {
+            parentProd.variants.push({
+                id: sku,
+                name: ov.nombre,
+                costoCompra: ov.costo_compra || 0,
+                porcentajeUtilidad: ov.porcentaje_utilidad,
+                iva: ov.iva,
+                oferta: ov.oferta || null,
+                precioNovaClienteUSD: ov.precio_novacliente || 0,
+                inhabilitado: false,
+                activo: true
+            });
+            knownIds.add(sku);
+        } else {
+            const relImgs = (Array.isArray(ov.imagenes) && ov.imagenes.length > 0)
+                ? ov.imagenes
+                : [`productos/${sku}.webp`];
+            const newProd = {
+                id: sku,
+                name: ov.nombre,
+                category: ov.categoria || 'General',
+                model: ov.modelo || '',
+                desc: ov.descripcion || '',
+                costoCompra: ov.costo_compra || 0,
+                porcentajeUtilidad: ov.porcentaje_utilidad,
+                iva: ov.iva,
+                oferta: ov.oferta || null,
+                precioNovaClienteUSD: ov.precio_novacliente || 0,
+                images: relImgs,
+                specs: {},
+                inhabilitado: false,
+                activo: true
+            };
+            products.push(newProd);
+            productsById.set(sku, newProd);
+            knownIds.add(sku);
         }
     });
 }
@@ -152,23 +219,33 @@ function updateBcvDisplays() {
             }
         }
 
-        // Sincronizar productos inhabilitados / actualizados desde el ERP
+        // Sincronizar productos completos y precios actualizados desde Supabase (rutas de imagen ligeras, 0 binarios)
         let from = 0;
         const pageSize = 1000;
         while (true) {
             const { data: prodRows, error: prodErr } = await client
                 .from('productos')
-                .select('id, nombre, categoria, costo_compra, activo, specs')
+                .select('id, parent_id, nombre, categoria, modelo, descripcion, costo_compra, precio_novacliente, imagenes, specs, activo')
                 .range(from, from + pageSize - 1);
             if (prodErr || !Array.isArray(prodRows) || prodRows.length === 0) break;
             prodRows.forEach(r => {
-                const isDis = r.activo === false || (r.specs && r.specs.inhabilitado === true) || !r.nombre || String(r.nombre).trim() === '';
+                const specs = (r.specs && typeof r.specs === 'object') ? r.specs : {};
+                const isDis = r.activo === false || specs.inhabilitado === true || !r.nombre || String(r.nombre).trim() === '';
                 if (isDis) _cloudDisabledIds.add(r.id);
                 else _cloudDisabledIds.delete(r.id);
+                const imgs = Array.isArray(r.imagenes) ? r.imagenes.filter(x => typeof x === 'string' && !x.startsWith('data:')) : [];
                 _cloudProductOverrides.set(r.id, {
+                    parent_id: r.parent_id || null,
                     nombre: r.nombre || '',
                     categoria: r.categoria || '',
+                    modelo: r.modelo || '',
+                    descripcion: r.descripcion || '',
                     costo_compra: parseFloat(r.costo_compra) || 0,
+                    precio_novacliente: parseFloat(r.precio_novacliente) || 0,
+                    porcentaje_utilidad: (typeof specs.porcentaje_utilidad === 'number') ? specs.porcentaje_utilidad : undefined,
+                    iva: (typeof specs.iva === 'number') ? specs.iva : undefined,
+                    oferta: specs.oferta || null,
+                    imagenes: imgs,
                     disabled: isDis
                 });
             });
@@ -532,10 +609,39 @@ function resetPaginationAndFilter() {
     setTimeout(updateCategoryNavState, 150);
 }
 
-function calcularPrecios(costoCompra) {
-    let precioNovaClientesUSD = costoCompra * PORCENTAJE_UTILIDAD * PORCENTAJE_IVA;
-    let precioPublicoBs = precioNovaClientesUSD * TASA_INTERNA;
-    let precioPublicoUSD = precioPublicoBs / TASA_BCV;
+function _isOfferCurrentlyActive(item) {
+    if (!item || !item.oferta || !item.oferta.activa) return false;
+    const now = Date.now();
+    if (item.oferta.fechaInicio && now < item.oferta.fechaInicio) return false;
+    if (item.oferta.fechaFin && now > item.oferta.fechaFin) return false;
+    return true;
+}
+
+function calcularPrecios(prodOrCost, variantObj = null) {
+    const target = variantObj || ((prodOrCost && typeof prodOrCost === 'object') ? prodOrCost : null);
+    const costoCompra = target ? (parseFloat(target.costoCompra) || 0) : (parseFloat(prodOrCost) || 0);
+
+    let utilMult = PORCENTAJE_UTILIDAD;
+    if (target) {
+        if (_isOfferCurrentlyActive(target)) {
+            utilMult = 1 + ((parseFloat(target.oferta.utilidadOferta) || 0) / 100);
+        } else if (typeof target.porcentajeUtilidad === 'number' && !isNaN(target.porcentajeUtilidad)) {
+            utilMult = 1 + (target.porcentajeUtilidad / 100);
+        }
+    }
+
+    let ivaMult = PORCENTAJE_IVA;
+    if (target && typeof target.iva === 'number' && !isNaN(target.iva)) {
+        ivaMult = 1 + (target.iva / 100);
+    }
+
+    let precioNovaClientesUSD = costoCompra * utilMult * ivaMult;
+    if (costoCompra <= 0 && target && typeof target.precioNovaClienteUSD === 'number' && target.precioNovaClienteUSD > 0) {
+        precioNovaClientesUSD = target.precioNovaClienteUSD;
+    }
+
+    const precioPublicoBs = precioNovaClientesUSD * TASA_INTERNA;
+    const precioPublicoUSD = precioPublicoBs / TASA_BCV;
     return { novaClientesUSD: precioNovaClientesUSD, publicoBs: precioPublicoBs, publicoUSD: precioPublicoUSD };
 }
 
@@ -668,7 +774,7 @@ function renderProducts(productList) {
     const isUnlocked = hasCustomerSession();
     let htmlContent = '';
     productList.forEach(prod => {
-        const precios = calcularPrecios(prod.costoCompra);
+        const precios = calcularPrecios(prod);
         const imgSrc = (prod.images && prod.images.length > 0) ? prod.images[0] : 'productos/NO_PHOTO.webp';
         const safeProdId = _escapeHtml(prod.id);
         const safeProdName = _escapeHtml(prod.name);
@@ -830,7 +936,8 @@ function updateQuickViewPrices() {
         if (priceBox) priceBox.style.display = 'none';
     } else {
         if (priceBox) priceBox.style.display = 'block';
-        const precios = calcularPrecios(costo);
+        const selectedVariant = currentViewedProduct.variants ? currentViewedProduct.variants[currentVariantIndex] : null;
+        const precios = calcularPrecios(currentViewedProduct, selectedVariant);
         document.getElementById('qvPrice').innerText = `Precio: $${precios.publicoUSD.toFixed(2)}`;
         document.getElementById('qvPriceVes').innerText = `Ref: Bs. ${precios.publicoBs.toFixed(2)}`;
         document.getElementById('qvPriceNova').innerText = `$${precios.novaClientesUSD.toFixed(2)}`;
@@ -1041,7 +1148,7 @@ function updateCartUI() {
 
     let htmlContent = '';
     cart.forEach((item, index) => {
-        const preciosItem = calcularPrecios(item.costoCompra);
+        const preciosItem = calcularPrecios(item);
         totalPublicUSD += preciosItem.publicoUSD * item.quantity;
         totalPublicBs += preciosItem.publicoBs * item.quantity;
         totalNovaUSD += preciosItem.novaClientesUSD * item.quantity;
@@ -1315,7 +1422,7 @@ async function sendWhatsApp() {
     let totalEstimadoBs = 0;
     let totalNovaUSD = 0;
     cart.forEach(item => {
-        const precios = calcularPrecios(item.costoCompra);
+        const precios = calcularPrecios(item);
         const subtotalUSD = precios.publicoUSD * item.quantity;
         const subtotalBs = precios.publicoBs * item.quantity;
         totalEstimadoUSD += subtotalUSD;
