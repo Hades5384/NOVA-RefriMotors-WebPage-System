@@ -177,46 +177,146 @@ function _applyCloudOverrideToCatalog() {
     });
 }
 
+// Estado de sincronización inicial y Realtime
+let _isInitialCloudSyncPending = Boolean(
+    typeof document !== 'undefined' &&
+    document.getElementById('products-container') &&
+    _getCRMClient()
+);
+let _isSyncingCloud = false;
+let _catalogRealtimeChannel = null;
+let _lastCloudSyncAt = 0;
+
 // Función para sincronizar la visualización de la tasa BCV en cabecera y carrito
 function updateBcvDisplays() {
-    const formatted = `Bs. ${TASA_BCV.toFixed(2)}`;
     const elHeader = document.getElementById('bcv-display');
     const elCart = document.getElementById('cart-bcv-display');
-    if (elHeader) elHeader.innerText = formatted;
-    if (elCart) elCart.innerText = formatted;
+    if (_isInitialCloudSyncPending) {
+        if (elHeader) {
+            elHeader.classList.add('bcv-skeleton');
+            elHeader.innerText = 'Cargando...';
+        }
+        if (elCart) {
+            elCart.classList.add('bcv-skeleton');
+            elCart.innerText = 'Cargando...';
+        }
+        return;
+    }
+    const formatted = `Bs. ${TASA_BCV.toFixed(2)}`;
+    if (elHeader) {
+        elHeader.classList.remove('bcv-skeleton');
+        elHeader.innerText = formatted;
+    }
+    if (elCart) {
+        elCart.classList.remove('bcv-skeleton');
+        elCart.innerText = formatted;
+    }
+}
+
+function renderCatalogSkeleton(count = 12) {
+    const container = document.getElementById('products-container');
+    if (!container) return;
+    container.setAttribute('aria-busy', 'true');
+    const n = Math.max(4, Math.min(count, 16));
+    let html = '';
+    for (let i = 0; i < n; i++) {
+        html += `
+            <div class="product-card skeleton-card" aria-hidden="true">
+                <div class="skeleton-box skeleton-img"></div>
+                <div class="skeleton-box skeleton-code"></div>
+                <div class="skeleton-box skeleton-title"></div>
+                <div class="skeleton-box skeleton-title-short"></div>
+                <div class="skeleton-price-wrap">
+                    <div class="skeleton-box skeleton-price"></div>
+                    <div class="skeleton-box skeleton-subprice"></div>
+                </div>
+                <div class="skeleton-box skeleton-btn"></div>
+            </div>
+        `;
+    }
+    container.innerHTML = html;
+}
+
+function _applyConfigRow(data) {
+    if (!data || typeof data !== 'object') return false;
+    let changed = false;
+    const bcv = parseFloat(data.tasa_bcv);
+    if (!isNaN(bcv) && bcv > 0 && Math.abs(bcv - TASA_BCV) > 0.001) {
+        TASA_BCV = bcv;
+        changed = true;
+    }
+    const interna = parseFloat(data.tasa_interna);
+    if (!isNaN(interna) && interna > 0 && Math.abs(interna - TASA_INTERNA) > 0.001) {
+        TASA_INTERNA = interna;
+        changed = true;
+    }
+    const util = parseFloat(data.porcentaje_utilidad);
+    if (!isNaN(util) && util > 0) {
+        const normUtil = util >= 1 ? util : (1 + util);
+        if (Math.abs(normUtil - PORCENTAJE_UTILIDAD) > 0.0001) {
+            PORCENTAJE_UTILIDAD = normUtil;
+            changed = true;
+        }
+    }
+    const iva = parseFloat(data.porcentaje_iva);
+    if (!isNaN(iva) && iva >= 0) {
+        const normIva = iva >= 1 ? iva : (1 + iva);
+        if (Math.abs(normIva - PORCENTAJE_IVA) > 0.0001) {
+            PORCENTAJE_IVA = normIva;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+function _applyProductRow(r) {
+    if (!r || !r.id) return;
+    const specs = (r.specs && typeof r.specs === 'object') ? r.specs : {};
+    const isDis = r.activo === false || specs.inhabilitado === true || !r.nombre || String(r.nombre).trim() === '';
+    if (isDis) _cloudDisabledIds.add(r.id);
+    else _cloudDisabledIds.delete(r.id);
+    const imgs = Array.isArray(r.imagenes) ? r.imagenes.filter(x => typeof x === 'string' && !x.startsWith('data:')) : [];
+    _cloudProductOverrides.set(r.id, {
+        parent_id: r.parent_id || null,
+        nombre: r.nombre || '',
+        categoria: r.categoria || '',
+        modelo: r.modelo || '',
+        descripcion: r.descripcion || '',
+        costo_compra: parseFloat(r.costo_compra) || 0,
+        precio_novacliente: parseFloat(r.precio_novacliente) || 0,
+        porcentaje_utilidad: (typeof specs.porcentaje_utilidad === 'number') ? specs.porcentaje_utilidad : undefined,
+        iva: (typeof specs.iva === 'number') ? specs.iva : undefined,
+        oferta: specs.oferta || null,
+        imagenes: imgs,
+        disabled: isDis
+    });
+}
+
+function _refreshCatalogViewsAfterSync() {
+    updateBcvDisplays();
+    if (document.getElementById('products-container')) filterProducts();
+    if (document.getElementById('cart-items')) updateCartUI();
+    if (currentViewedProduct && document.getElementById('quickViewModal')?.classList.contains('active')) {
+        if (_isCatalogProductDisabled(currentViewedProduct)) closeQuickView();
+        else updateQuickViewPrices();
+    }
 }
 
 // Sincronizar tasa BCV, márgenes y estado de productos desde Supabase si hay conexión
-(async function syncCloudSettings() {
+async function syncCloudSettings(options = {}) {
+    const { isInitial = false } = options;
+    if (_isSyncingCloud) return;
+    _isSyncingCloud = true;
+    let needsRerender = isInitial;
+
     try {
         const client = _getCRMClient();
         if (!client) return;
 
-        let needsRerender = false;
         const { data, error } = await client.from('configuracion').select('tasa_bcv,tasa_interna,porcentaje_utilidad,porcentaje_iva').eq('id', 'default').maybeSingle();
         if (error) console.warn('[Catálogo Web] Aviso leyendo configuración:', error.message);
-        if (data) {
-            const bcv = parseFloat(data.tasa_bcv);
-            if (!isNaN(bcv) && bcv > 0 && Math.abs(bcv - TASA_BCV) > 0.001) {
-                TASA_BCV = bcv;
-                updateBcvDisplays();
-                needsRerender = true;
-            }
-            const interna = parseFloat(data.tasa_interna);
-            if (!isNaN(interna) && interna > 0 && Math.abs(interna - TASA_INTERNA) > 0.001) {
-                TASA_INTERNA = interna;
-                needsRerender = true;
-            }
-            const util = parseFloat(data.porcentaje_utilidad);
-            if (!isNaN(util) && util > 0) {
-                PORCENTAJE_UTILIDAD = util >= 1 ? util : (1 + util);
-                needsRerender = true;
-            }
-            const iva = parseFloat(data.porcentaje_iva);
-            if (!isNaN(iva) && iva >= 0) {
-                PORCENTAJE_IVA = iva >= 1 ? iva : (1 + iva);
-                needsRerender = true;
-            }
+        if (data && _applyConfigRow(data)) {
+            needsRerender = true;
         }
 
         // Sincronizar productos completos y precios actualizados desde Supabase (rutas de imagen ligeras, 0 binarios)
@@ -228,48 +328,77 @@ function updateBcvDisplays() {
                 .select('id, parent_id, nombre, categoria, modelo, descripcion, costo_compra, precio_novacliente, imagenes, specs, activo')
                 .range(from, from + pageSize - 1);
             if (prodErr || !Array.isArray(prodRows) || prodRows.length === 0) break;
-            prodRows.forEach(r => {
-                const specs = (r.specs && typeof r.specs === 'object') ? r.specs : {};
-                const isDis = r.activo === false || specs.inhabilitado === true || !r.nombre || String(r.nombre).trim() === '';
-                if (isDis) _cloudDisabledIds.add(r.id);
-                else _cloudDisabledIds.delete(r.id);
-                const imgs = Array.isArray(r.imagenes) ? r.imagenes.filter(x => typeof x === 'string' && !x.startsWith('data:')) : [];
-                _cloudProductOverrides.set(r.id, {
-                    parent_id: r.parent_id || null,
-                    nombre: r.nombre || '',
-                    categoria: r.categoria || '',
-                    modelo: r.modelo || '',
-                    descripcion: r.descripcion || '',
-                    costo_compra: parseFloat(r.costo_compra) || 0,
-                    precio_novacliente: parseFloat(r.precio_novacliente) || 0,
-                    porcentaje_utilidad: (typeof specs.porcentaje_utilidad === 'number') ? specs.porcentaje_utilidad : undefined,
-                    iva: (typeof specs.iva === 'number') ? specs.iva : undefined,
-                    oferta: specs.oferta || null,
-                    imagenes: imgs,
-                    disabled: isDis
-                });
-            });
+            prodRows.forEach(_applyProductRow);
             needsRerender = true;
             if (prodRows.length < pageSize) break;
             from += pageSize;
         }
         _applyCloudOverrideToCatalog();
-
-        if (needsRerender) {
-            if (document.getElementById('products-container')) filterProducts();
-            if (document.getElementById('cart-items')) updateCartUI();
-            if (currentViewedProduct && document.getElementById('quickViewModal')?.classList.contains('active')) {
-                if (_isCatalogProductDisabled(currentViewedProduct)) closeQuickView();
-                else updateQuickViewPrices();
-            }
-        }
+        _lastCloudSyncAt = Date.now();
     } catch (e) {
         console.warn('[Catálogo Web] Sin sincronización en la nube (modo offline):', e);
+    } finally {
+        _isSyncingCloud = false;
+        if (isInitial) _isInitialCloudSyncPending = false;
+        if (needsRerender) _refreshCatalogViewsAfterSync();
+        else updateBcvDisplays();
     }
-})();
+}
 
-// Mostrar tasa BCV de forma segura al inicio
+function initCatalogRealtime() {
+    const client = _getCRMClient();
+    if (!client || typeof client.channel !== 'function' || _catalogRealtimeChannel) return;
+
+    try {
+        _catalogRealtimeChannel = client
+            .channel('nova-catalog-realtime')
+            .on('postgres_changes', { event: '*', schema: 'public', table: 'configuracion' }, (payload) => {
+                const row = payload && payload.new;
+                if (row && _applyConfigRow(row)) {
+                    _lastCloudSyncAt = Date.now();
+                    _refreshCatalogViewsAfterSync();
+                }
+            })
+            .on('postgres_changes', { event: '*', schema: 'public', table: 'productos' }, (payload) => {
+                if (!payload) return;
+                if (payload.eventType === 'DELETE' && payload.old && payload.old.id) {
+                    _cloudDisabledIds.add(payload.old.id);
+                    _cloudProductOverrides.delete(payload.old.id);
+                } else if (payload.new && payload.new.id) {
+                    _applyProductRow(payload.new);
+                }
+                _applyCloudOverrideToCatalog();
+                _lastCloudSyncAt = Date.now();
+                _refreshCatalogViewsAfterSync();
+            })
+            .subscribe();
+    } catch (rtErr) {
+        console.warn('[Catálogo Web] Realtime no disponible:', rtErr);
+    }
+
+    if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', () => {
+            if (!document.hidden && (Date.now() - _lastCloudSyncAt > 15000)) {
+                syncCloudSettings({ isInitial: false });
+            }
+        });
+    }
+}
+
+// Fail-safe por si la red móvil demora demasiado: mostrar catálogo local tras 4.5s
+if (_isInitialCloudSyncPending) {
+    setTimeout(() => {
+        if (_isInitialCloudSyncPending) {
+            _isInitialCloudSyncPending = false;
+            _refreshCatalogViewsAfterSync();
+        }
+    }, 4500);
+}
+
+// Mostrar tasa BCV (o estado skeleton mientras sincroniza) al inicio
 updateBcvDisplays();
+syncCloudSettings({ isInitial: true });
+initCatalogRealtime();
 
 // --- GESTIÓN DE SESIÓN DE CLIENTES Y ACCESO A PRECIOS ---
 function getCustomerSession() {
@@ -661,6 +790,13 @@ function setCategory(categoryName, btnElement) {
 }
 
 function filterProducts() {
+    if (_isInitialCloudSyncPending) {
+        renderCatalogSkeleton(typeof itemsPerPage === 'number' ? itemsPerPage : 12);
+        const pagContainer = document.getElementById('pagination-container');
+        if (pagContainer) pagContainer.innerHTML = '';
+        return;
+    }
+
     const searchInput = document.getElementById('searchInput');
     const query = searchInput ? searchInput.value.toLowerCase().trim() : '';
 
@@ -767,6 +903,8 @@ function changePage(pageNumber) {
 // ==========================================
 function renderProducts(productList) {
     const container = document.getElementById('products-container');
+    if (!container) return;
+    container.removeAttribute('aria-busy');
     if (productList.length === 0) {
         container.innerHTML = '<p style="grid-column: 1/-1; text-align: center; color: #666;">No se encontraron repuestos con estos filtros.</p>';
         return;
